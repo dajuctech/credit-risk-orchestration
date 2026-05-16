@@ -1,0 +1,50 @@
+id: chat_with_rag
+namespace: zoomcamp.credit
+description: "Ask Gemini about Kestra 1.1 WITH documentation context retrieved at query time. Compare the output against 10_chat_without_rag.yaml — the grounded answer should be specific and version-accurate."
+
+tasks:
+
+  # ── FETCH: pull the Kestra v1.1.0 release notes from GitHub.
+  #    Kestra's repo no longer ships a CHANGELOG.md at the root, so we
+  #    use the GitHub Releases API which returns the notes in `.body`.
+  - id: fetch_docs
+    type: io.kestra.plugin.core.http.Download
+    uri: "https://api.github.com/repos/kestra-io/kestra/releases/tags/v1.1.0"
+
+  # ── EXTRACT: pull `body` out of the JSON release payload, trim to a
+  #    context window the model can handle, surface it as a task output.
+  - id: extract_context
+    type: io.kestra.plugin.scripts.python.Script
+    beforeCommands:
+      - pip install --quiet kestra
+    inputFiles:
+      release.json: "{{ outputs.fetch_docs.uri }}"
+    script: |
+      import json
+      with open('release.json') as f:
+          release = json.load(f)
+      context = release.get('body', '')[:3000]
+      print(context)
+      from kestra import Kestra
+      Kestra.outputs({"context": context})
+
+  # ── ASK: same question as the no-RAG flow, but grounded in the
+  #    extracted documentation via a system message.
+  - id: ask_with_context
+    type: io.kestra.plugin.ai.completion.ChatCompletion
+    provider:
+      type: io.kestra.plugin.ai.provider.GoogleGemini
+      apiKey: "{{ secret('GEMINI_API_KEY') }}"
+      modelName: gemini-2.5-flash
+    messages:
+      - type: SYSTEM
+        content: |
+          You are a Kestra expert. Answer only from the documentation below.
+          Documentation:
+          {{ outputs.extract_context.vars.context }}
+      - type: USER
+        content: "What are the key new features in this version of Kestra?"
+
+  - id: log_rag_response
+    type: io.kestra.plugin.core.log.Log
+    message: "Response WITH RAG:\n{{ outputs.ask_with_context.textOutput }}"

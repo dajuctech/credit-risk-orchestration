@@ -1,0 +1,142 @@
+id: gcp_loans_scheduled
+namespace: zoomcamp.credit
+description: "Scheduled monthly cloud ELT — runs on the 1st of each month at 9am UTC, supports backfill via the Triggers tab. Mirrors Step 7's 05_postgres_loans_scheduled.yaml pattern."
+
+# ── VARIABLES: derive year/month directly from trigger.date ─────────
+# This flow is meant to be run via:
+#   - Schedule trigger fires (monthly cron)
+#   - Backfill from the Triggers tab (24 historical months)
+#
+# Do NOT click the "Execute" button — there's no trigger context there,
+# so trigger.date is undefined and the flow fails. For ad-hoc loads of
+# a specific month (e.g. to fill a gap), use flow 08_gcp_loans.yaml
+# instead (it takes inputs.year / inputs.month).
+variables:
+  year:      "{{ trigger.date | date('yyyy') }}"
+  month:     "{{ trigger.date | date('MM') }}"
+  file_name: "loans_{{ trigger.date | date('yyyy') }}-{{ trigger.date | date('MM') }}.csv.gz"
+
+# ── CONCURRENCY: only run ONE execution at a time ───────────────────
+# Critical for backfill: queues the 24 historical runs serially so
+# external-table swaps and MERGEs don't race each other.
+concurrency:
+  limit: 1
+
+tasks:
+
+  # ── STAGE: copy the monthly CSV into Kestra's task working dir ────
+  - id: stage_local_file
+    type: io.kestra.plugin.scripts.shell.Commands
+    taskRunner:
+      type: io.kestra.plugin.core.runner.Process
+    outputFiles:
+      - "loans_{{ trigger.date | date('yyyy') }}-{{ trigger.date | date('MM') }}.csv.gz"
+    commands:
+      - cp "/app/data/loans_{{ trigger.date | date('yyyy') }}-{{ trigger.date | date('MM') }}.csv.gz" "loans_{{ trigger.date | date('yyyy') }}-{{ trigger.date | date('MM') }}.csv.gz"
+
+  # ── LOAD: upload the staged file to GCS ────────────────────────────
+  - id: upload_to_gcs
+    type: io.kestra.plugin.gcp.gcs.Upload
+    serviceAccount: "{{ secret('GCP_CREDS') }}"
+    projectId: "{{ kv('GCP_PROJECT_ID') }}"
+    from: "{{ outputs.stage_local_file.outputFiles['loans_' ~ (trigger.date | date('yyyy')) ~ '-' ~ (trigger.date | date('MM')) ~ '.csv.gz'] }}"
+    to: "gs://{{ kv('GCP_BUCKET_NAME') }}/loans/{{ trigger.date | date('yyyy') }}/{{ trigger.date | date('MM') }}/loans_{{ trigger.date | date('yyyy') }}-{{ trigger.date | date('MM') }}.csv.gz"
+
+  # ── CREATE EXTERNAL TABLE pointing at the GCS file ─────────────────
+  - id: create_external_table
+    type: io.kestra.plugin.gcp.bigquery.Query
+    serviceAccount: "{{ secret('GCP_CREDS') }}"
+    projectId: "{{ kv('GCP_PROJECT_ID') }}"
+    location: "{{ kv('GCP_BQ_LOCATION') }}"
+    sql: |
+      CREATE OR REPLACE EXTERNAL TABLE `{{ kv('GCP_PROJECT_ID') }}.{{ kv('GCP_DATASET') }}.loan_applications_external_{{ trigger.date | date('yyyy') }}_{{ trigger.date | date('MM') }}`
+      OPTIONS (
+          format            = 'CSV',
+          skip_leading_rows = 1,
+          compression       = 'GZIP',
+          uris              = ['gs://{{ kv("GCP_BUCKET_NAME") }}/loans/{{ trigger.date | date('yyyy') }}/{{ trigger.date | date('MM') }}/loans_{{ trigger.date | date('yyyy') }}-{{ trigger.date | date('MM') }}.csv.gz']
+      );
+
+  # ── TRANSFORM: MERGE into the native production table ─────────────
+  - id: merge_to_native_table
+    type: io.kestra.plugin.gcp.bigquery.Query
+    serviceAccount: "{{ secret('GCP_CREDS') }}"
+    projectId: "{{ kv('GCP_PROJECT_ID') }}"
+    location: "{{ kv('GCP_BQ_LOCATION') }}"
+    sql: |
+      CREATE TABLE IF NOT EXISTS `{{ kv('GCP_PROJECT_ID') }}.{{ kv('GCP_DATASET') }}.loan_applications` (
+          id            INT64,
+          loan_amnt     NUMERIC,
+          term          STRING,
+          int_rate      NUMERIC,
+          grade         STRING,
+          loan_status   STRING,
+          annual_inc    NUMERIC,
+          dti           NUMERIC,
+          delinq_2yrs   INT64,
+          purpose       STRING,
+          total_pymnt   NUMERIC,
+          issue_d       STRING,
+          load_year     STRING,
+          load_month    STRING,
+          loaded_at     TIMESTAMP
+      );
+
+      MERGE `{{ kv('GCP_PROJECT_ID') }}.{{ kv('GCP_DATASET') }}.loan_applications` T
+      USING (
+          SELECT
+              CAST(id AS INT64)                          AS id,
+              CAST(loan_amnt AS NUMERIC)                 AS loan_amnt,
+              term                                       AS term,
+              CAST(REPLACE(CAST(int_rate AS STRING), '%', '') AS NUMERIC) AS int_rate,
+              grade                                      AS grade,
+              loan_status                                AS loan_status,
+              CAST(annual_inc AS NUMERIC)                AS annual_inc,
+              CAST(dti AS NUMERIC)                       AS dti,
+              CAST(delinq_2yrs AS INT64)                 AS delinq_2yrs,
+              purpose                                    AS purpose,
+              CAST(total_pymnt AS NUMERIC)               AS total_pymnt,
+              issue_d                                    AS issue_d,
+              '{{ trigger.date | date('yyyy') }}'        AS load_year,
+              '{{ trigger.date | date('MM') }}'          AS load_month,
+              CURRENT_TIMESTAMP()                        AS loaded_at
+          FROM `{{ kv('GCP_PROJECT_ID') }}.{{ kv('GCP_DATASET') }}.loan_applications_external_{{ trigger.date | date('yyyy') }}_{{ trigger.date | date('MM') }}`
+          WHERE id IS NOT NULL
+      ) S
+      ON T.id = S.id
+      WHEN MATCHED THEN
+          UPDATE SET loan_status = S.loan_status,
+                     total_pymnt = S.total_pymnt,
+                     loaded_at   = S.loaded_at
+      WHEN NOT MATCHED THEN
+          INSERT ROW;
+
+  # ── VERIFY: count rows and compute averages for the loaded month ──
+  - id: verify
+    type: io.kestra.plugin.gcp.bigquery.Query
+    serviceAccount: "{{ secret('GCP_CREDS') }}"
+    projectId: "{{ kv('GCP_PROJECT_ID') }}"
+    location: "{{ kv('GCP_BQ_LOCATION') }}"
+    fetchType: FETCH
+    sql: |
+      SELECT
+          load_year,
+          load_month,
+          COUNT(*)                       AS rows_loaded,
+          ROUND(AVG(loan_amnt), 2)       AS avg_loan_amnt,
+          ROUND(AVG(int_rate), 2)        AS avg_int_rate
+      FROM `{{ kv('GCP_PROJECT_ID') }}.{{ kv('GCP_DATASET') }}.loan_applications`
+      WHERE load_year = '{{ trigger.date | date('yyyy') }}' AND load_month = '{{ trigger.date | date('MM') }}'
+      GROUP BY load_year, load_month;
+
+  - id: log_verify
+    type: io.kestra.plugin.core.log.Log
+    message: |
+      BigQuery load result for {{ trigger.date | date('yyyy') }}-{{ trigger.date | date('MM') }}:
+      {{ outputs.verify.rows }}
+
+# ── TRIGGERS: schedule fires monthly on the 1st at 9am UTC ──────────
+triggers:
+  - id: monthly_1st_9am_cloud
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "0 9 1 * *"

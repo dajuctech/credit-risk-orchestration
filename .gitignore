@@ -1,0 +1,45 @@
+# ── Python ──────────────────────────────────────────────────
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ── Environment files — never commit real credentials ──────
+# .env holds DB passwords, base64-encoded service-account JSON,
+# and the Gemini API key. Only .env.example (placeholders) is committed.
+.env
+.env.*
+!.env.example
+*.bak
+
+# ── Data files — never commit the Lending Club CSVs ────────
+# data/lending_club_2015_2016.csv is the 711 MB Module 01 source;
+# data/loans_YYYY-MM.csv.gz are the 24 splits used by the flows.
+data/*.csv
+data/*.csv.gz
+*.parquet
+
+# ── Cloud credentials — never commit service-account JSON ──
+# The SA key lives outside the repo (~/.gcp-keys/) and is
+# delivered to Kestra as a base64 SECRET_GCP_CREDS env var.
+*-sa.json
+*-credentials.json
+google-credentials*.json
+service-account*.json
+
+# ── uv ──────────────────────────────────────────────────────
+.python-version
+
+# ── IDE / OS ────────────────────────────────────────────────
+.vscode/
+.idea/
+.DS_Store
+*.swp
+*~
+
+*.md
+!README.md

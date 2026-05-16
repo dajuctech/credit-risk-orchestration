@@ -1,0 +1,51 @@
+id: getting_started_etl
+namespace: zoomcamp.credit
+description: "Read the Lending Club CSV, summarise January 2015 loans with DuckDB"
+
+tasks:
+
+  # ── TRANSFORM: read the local CSV with DuckDB, filter to one month ──
+  - id: summarise_january_2015
+    type: io.kestra.plugin.scripts.python.Script
+    # Mount the host's data folder INTO the spawned Python container,
+    # so DuckDB can read the CSV directly.
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      volumes:
+        - /Users/daniel/Documents/Projects/Data Engineer Tools/DataTalksClub/02-workflow-orchestration/credit-orchestration/data:/app/data
+    beforeCommands:
+      - pip install kestra duckdb pandas
+    script: |
+      import duckdb
+
+      conn = duckdb.connect()
+
+      # We filter to January 2015 and summarise by loan grade — the
+      # core credit-risk lens from Module 01.
+      summary = conn.execute("""
+          SELECT
+              grade,
+              COUNT(*)                                                  AS loans,
+              ROUND(AVG(loan_amnt), 2)                                  AS avg_loan_amnt,
+              ROUND(AVG(int_rate), 2)                                   AS avg_int_rate,
+              ROUND(AVG(annual_inc), 2)                                 AS avg_annual_inc,
+              ROUND(AVG(dti), 2)                                        AS avg_dti
+          FROM read_csv_auto('/app/data/lending_club_2015_2016.csv')
+          WHERE issue_d = 'Jan-2015'
+          GROUP BY grade
+          ORDER BY grade
+      """).fetchdf()
+
+      print("--- January 2015 loans by grade ---")
+      print(summary.to_string(index=False))
+
+      total = int(summary['loans'].sum())
+      print(f"\nTotal loans issued in January 2015: {total:,}")
+
+      from kestra import Kestra
+      Kestra.outputs({"row_count": total})
+
+  # ── LOG: confirm the captured row count ─────────────────────────────
+  - id: log_done
+    type: io.kestra.plugin.core.log.Log
+    message: "ETL complete. Total loans summarised for Jan 2015: {{ outputs.summarise_january_2015.vars.row_count }}"

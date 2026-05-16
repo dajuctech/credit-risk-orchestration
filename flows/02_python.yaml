@@ -1,0 +1,30 @@
+id: python_example
+namespace: zoomcamp.credit
+description: "Run Python inside a Kestra flow and pass its output to the next task"
+
+tasks:
+
+  # ── PYTHON SCRIPT: fetch a value from a public API ──────────────────
+  - id: fetch_loan_stats
+    type: io.kestra.plugin.scripts.python.Script
+    beforeCommands:
+      - pip install kestra requests        # kestra → for Kestra.outputs()
+    script: |
+      import urllib.request
+      import json
+
+      url = "https://hub.docker.com/v2/repositories/library/postgres/"
+      with urllib.request.urlopen(url) as response:
+          data = json.loads(response.read().decode())
+
+      pull_count = data.get("pull_count", 0)
+      print(f"Postgres Docker image has been pulled {pull_count:,} times")
+
+      # Hand the value to Kestra so the next task can read it
+      from kestra import Kestra
+      Kestra.outputs({"pull_count": pull_count})
+
+  # ── LOG TASK: read the value the Python task produced ───────────────
+  - id: log_result
+    type: io.kestra.plugin.core.log.Log
+    message: "Captured value from Python: {{ outputs.fetch_loan_stats.vars.pull_count }} pulls"

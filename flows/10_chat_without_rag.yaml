@@ -1,0 +1,18 @@
+id: chat_without_rag
+namespace: zoomcamp.credit
+description: "Ask Gemini about Kestra 1.1 WITHOUT documentation context — the baseline for comparing against the RAG version in 11_chat_with_rag.yaml."
+
+tasks:
+  - id: ask
+    type: io.kestra.plugin.ai.completion.ChatCompletion
+    provider:
+      type: io.kestra.plugin.ai.provider.GoogleGemini
+      apiKey: "{{ secret('GEMINI_API_KEY') }}"
+      modelName: gemini-2.5-flash
+    messages:
+      - type: USER
+        content: "What are the key new features in Kestra version 1.1?"
+
+  - id: log_response
+    type: io.kestra.plugin.core.log.Log
+    message: "Response WITHOUT RAG:\n{{ outputs.ask.textOutput }}"

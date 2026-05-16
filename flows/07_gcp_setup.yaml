@@ -1,0 +1,57 @@
+id: gcp_setup
+namespace: zoomcamp.credit
+description: "Provision and verify Module 02's GCS bucket and BigQuery dataset. Idempotent — safe to re-run."
+
+tasks:
+
+  # ── PROVISION 1: Create the GCS bucket (no-op if it already exists) ─
+  - id: create_bucket
+    type: io.kestra.plugin.gcp.gcs.CreateBucket
+    serviceAccount: "{{ secret('GCP_CREDS') }}"
+    projectId: "{{ kv('GCP_PROJECT_ID') }}"
+    name: "{{ kv('GCP_BUCKET_NAME') }}"
+    location: "{{ kv('GCP_GCS_REGION') }}"
+    ifExists: SKIP
+
+  # ── PROVISION 2: Create the BigQuery dataset (no-op if it exists) ──
+  - id: create_dataset
+    type: io.kestra.plugin.gcp.bigquery.CreateDataset
+    serviceAccount: "{{ secret('GCP_CREDS') }}"
+    projectId: "{{ kv('GCP_PROJECT_ID') }}"
+    name: "{{ kv('GCP_DATASET') }}"
+    location: "{{ kv('GCP_BQ_LOCATION') }}"
+    ifExists: SKIP
+
+  # ── VERIFY 1: List objects in the GCS bucket ──────────────────────
+  - id: list_bucket
+    type: io.kestra.plugin.gcp.gcs.List
+    serviceAccount: "{{ secret('GCP_CREDS') }}"
+    projectId: "{{ kv('GCP_PROJECT_ID') }}"
+    from: "gs://{{ kv('GCP_BUCKET_NAME') }}/"
+
+  - id: log_bucket
+    type: io.kestra.plugin.core.log.Log
+    message: |
+      GCS bucket OK.
+      Bucket: gs://{{ kv('GCP_BUCKET_NAME') }}/
+      Objects found: {{ outputs.list_bucket.blobs | length }}
+
+  # ── VERIFY 2: Query BigQuery — list tables in the dataset ─────────
+  - id: list_tables
+    type: io.kestra.plugin.gcp.bigquery.Query
+    serviceAccount: "{{ secret('GCP_CREDS') }}"
+    projectId: "{{ kv('GCP_PROJECT_ID') }}"
+    location: "{{ kv('GCP_BQ_LOCATION') }}"
+    fetchType: FETCH
+    sql: |
+      SELECT table_name
+      FROM `{{ kv('GCP_PROJECT_ID') }}.{{ kv('GCP_DATASET') }}.INFORMATION_SCHEMA.TABLES`
+      ORDER BY table_name;
+
+  - id: log_tables
+    type: io.kestra.plugin.core.log.Log
+    message: |
+      BigQuery dataset OK.
+      Dataset: {{ kv('GCP_PROJECT_ID') }}.{{ kv('GCP_DATASET') }}
+      Tables: {{ outputs.list_tables.rows }}
+      (Empty on first run — Step 9 will populate it.)

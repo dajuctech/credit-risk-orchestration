@@ -1,0 +1,131 @@
+services:
+
+  # ── Your loan data database ─────────────────────────────────
+  pgdatabase:
+    image: postgres:18
+    container_name: credit_postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - credit_pgdata:/var/lib/postgresql
+    networks:
+      - credit_network
+
+  # ── pgAdmin — browse your loan data in the browser ──────────
+  pgadmin:
+    image: dpage/pgadmin4
+    container_name: credit_pgadmin
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD}
+    ports:
+      - "${PGADMIN_PORT:-8081}:80"
+    networks:
+      - credit_network
+    depends_on:
+      - pgdatabase
+
+  # ── Kestra's own internal database ──────────────────────────
+  kestra_postgres:
+    image: postgres:18
+    container_name: kestra_postgres
+    environment:
+      POSTGRES_USER: ${KESTRA_PG_USER}
+      POSTGRES_PASSWORD: ${KESTRA_PG_PASSWORD}
+      POSTGRES_DB: ${KESTRA_PG_DB}
+    volumes:
+      - kestra_pgdata:/var/lib/postgresql
+    networks:
+      - credit_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${KESTRA_PG_USER}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Kestra orchestration server ─────────────────────────────
+  kestra:
+    image: kestra/kestra:v1.1
+    container_name: kestra
+    pull_policy: always
+    user: "root"
+    command: server standalone
+    environment:
+      KESTRA_TASKS_SCRIPTS_DOCKER_VOLUME_ENABLED: "true"
+      # ── Pass loan-database credentials to Kestra as Secrets ─────
+      # Kestra exposes env vars prefixed with SECRET_ as encrypted
+      # secrets. Values must be base64-encoded. Flows reference them
+      # as {{ secret('POSTGRES_USER') }} etc. (no SECRET_ prefix).
+      # Values themselves live in the gitignored .env file — generate
+      # them with:  printf '%s' '<value>' | base64
+      SECRET_POSTGRES_USER:     ${SECRET_POSTGRES_USER}
+      SECRET_POSTGRES_PASSWORD: ${SECRET_POSTGRES_PASSWORD}
+      SECRET_POSTGRES_DB:       ${SECRET_POSTGRES_DB}
+      # ── GCP service-account JSON (base64-encoded) ──────────────
+      # The value lives in .env (gitignored) and is the base64 of
+      # ~/.gcp-keys/lending-pipeline-sa.json. Flows reference it as
+      # {{ secret('GCP_CREDS') }} — Kestra base64-decodes it on use.
+      SECRET_GCP_CREDS: ${SECRET_GCP_CREDS}
+      # ── Gemini API key for AI Copilot + chat flows (Step 11) ───
+      # Flows reference it as {{ secret('GEMINI_API_KEY') }}.
+      SECRET_GEMINI_API_KEY: ${SECRET_GEMINI_API_KEY}
+      # AI Copilot reads the raw key from this env var (not via secrets).
+      GEMINI_API_KEY: ${GEMINI_API_KEY}
+      KESTRA_CONFIGURATION: |
+        datasources:
+          postgres:
+            url: jdbc:postgresql://kestra_postgres:5432/${KESTRA_PG_DB}
+            driverClassName: org.postgresql.Driver
+            username: ${KESTRA_PG_USER}
+            password: ${KESTRA_PG_PASSWORD}
+        kestra:
+          server:
+            basicAuth:
+              enabled: false
+          repository:
+            type: postgres
+          storage:
+            type: local
+            local:
+              basePath: /app/storage
+          queue:
+            type: postgres
+          tasks:
+            tmpDir:
+              path: /tmp/kestra-wd/tmp
+            scripts:
+              docker:
+                volume-enabled: true
+          ai:
+            type: gemini
+            gemini:
+              model-name: gemini-2.5-flash
+              api-key: ${GEMINI_API_KEY}
+    ports:
+      - "${KESTRA_PORT:-8080}:8080"
+    volumes:
+      - kestra_data:/app/storage
+      - /var/run/docker.sock:/var/run/docker.sock
+      - kestra_tmp:/tmp/kestra-wd
+      - ./flows:/app/flows
+      - ./data:/app/data
+      - ./scripts:/app/scripts
+    networks:
+      - credit_network
+    depends_on:
+      kestra_postgres:
+        condition: service_healthy
+
+volumes:
+  credit_pgdata:
+  kestra_pgdata:
+  kestra_data:
+  kestra_tmp:
+
+networks:
+  credit_network:
+    driver: bridge

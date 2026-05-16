@@ -1,0 +1,51 @@
+id: hello_world
+namespace: zoomcamp.credit
+
+# ── INPUTS: values you pass in when triggering the flow ─────────────
+inputs:
+  - id: analyst_name
+    type: STRING
+    defaults: "Credit Risk Analyst"
+
+# ── VARIABLES: reusable values within this flow ─────────────────────
+variables:
+  welcome_message: "Hello {{ inputs.analyst_name }}, the loan pipeline is starting!"
+  pipeline_env: "development"
+
+# ── PLUGIN DEFAULTS: applied to every Log task in this flow ─────────
+pluginDefaults:
+  - type: io.kestra.plugin.core.log.Log
+    values:
+      level: INFO
+
+# ── CONCURRENCY: maximum 2 executions at the same time ──────────────
+concurrency:
+  limit: 2
+
+tasks:
+
+  - id: welcome
+    type: io.kestra.plugin.core.log.Log
+    message: "{{ vars.welcome_message }}"
+
+  - id: return_greeting
+    type: io.kestra.plugin.core.debug.Return
+    format: "Welcome {{ inputs.analyst_name }} to the credit risk pipeline!"
+
+  - id: log_greeting
+    type: io.kestra.plugin.core.log.Log
+    message: "Output from previous task: {{ outputs.return_greeting.value }}"
+
+  - id: processing_pause
+    type: io.kestra.plugin.core.flow.Sleep
+    duration: PT2S
+
+  - id: done
+    type: io.kestra.plugin.core.log.Log
+    message: "Pipeline ready! Environment: {{ vars.pipeline_env }}"
+
+# ── TRIGGERS: run automatically every day at 10am UTC ───────────────
+triggers:
+  - id: daily_10am
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "0 10 * * *"

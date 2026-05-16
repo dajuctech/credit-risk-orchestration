@@ -1,0 +1,163 @@
+id: postgres_loans_etl
+namespace: zoomcamp.credit
+description: "Load one month of Lending Club loans into Postgres using staging + MERGE"
+
+# ── INPUTS: which month to load (defaults to January 2015) ──────────
+inputs:
+  - id: year
+    type: STRING
+    defaults: "2015"
+  - id: month
+    type: STRING
+    defaults: "01"
+
+# ── VARIABLES: reusable values ──────────────────────────────────────
+variables:
+  staging_table:  "loans_staging"
+  prod_table:     "loan_applications"
+  file_path:      "/app/data/loans_{{ inputs.year }}-{{ inputs.month }}.csv.gz"
+
+# ── PLUGIN DEFAULTS: set Postgres connection once for all SQL tasks ──
+# Every JDBC Postgres task in this flow will inherit these values, so
+# we don't have to repeat the connection details on each one.
+pluginDefaults:
+  - type: io.kestra.plugin.jdbc.postgresql.Queries
+    values:
+      url: jdbc:postgresql://pgdatabase:5432/{{ secret('POSTGRES_DB') }}
+      username: "{{ secret('POSTGRES_USER') }}"
+      password: "{{ secret('POSTGRES_PASSWORD') }}"
+
+tasks:
+
+  # ── STEP 1: CREATE tables if they do not already exist ─────────────
+  # We use `id` (Lending Club's natural primary key) — no MD5 needed.
+  - id: create_tables
+    type: io.kestra.plugin.jdbc.postgresql.Queries
+    sql: |
+      CREATE TABLE IF NOT EXISTS {{ vars.prod_table }} (
+          id                  BIGINT PRIMARY KEY,
+          loan_amnt           NUMERIC,
+          term                TEXT,
+          int_rate            NUMERIC,
+          grade               TEXT,
+          loan_status         TEXT,
+          annual_inc          NUMERIC,
+          dti                 NUMERIC,
+          delinq_2yrs         INTEGER,
+          purpose             TEXT,
+          total_pymnt         NUMERIC,
+          issue_d             TEXT,
+          load_year           TEXT,
+          load_month          TEXT,
+          loaded_at           TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE TABLE IF NOT EXISTS {{ vars.staging_table }} (
+          LIKE {{ vars.prod_table }} INCLUDING DEFAULTS
+      );
+
+  # ── STEP 2: TRUNCATE staging table before loading new data ─────────
+  - id: truncate_staging
+    type: io.kestra.plugin.jdbc.postgresql.Queries
+    sql: "TRUNCATE TABLE {{ vars.staging_table }};"
+
+  # ── STEP 3: EXTRACT + TRANSFORM + LOAD to staging ──────────────────
+  - id: load_to_staging
+    type: io.kestra.plugin.scripts.python.Script
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      # Join the same Docker network as Postgres so the script can
+      # connect via hostname "pgdatabase". Without this, the spawned
+      # container can't see Compose service names.
+      networkMode: credit-orchestration_credit_network
+      volumes:
+        - /Users/daniel/Documents/Projects/Data Engineer Tools/DataTalksClub/02-workflow-orchestration/credit-orchestration/data:/app/data
+    env:
+      FILE_PATH:    "{{ vars.file_path }}"
+      STAGING_TBL:  "{{ vars.staging_table }}"
+      LOAD_YEAR:    "{{ inputs.year }}"
+      LOAD_MONTH:   "{{ inputs.month }}"
+      PG_USER:      "{{ secret('POSTGRES_USER') }}"
+      PG_PASSWORD:  "{{ secret('POSTGRES_PASSWORD') }}"
+      PG_DB:        "{{ secret('POSTGRES_DB') }}"
+    beforeCommands:
+      - pip install kestra pandas sqlalchemy psycopg2-binary
+    script: |
+      import os
+      import pandas as pd
+      from sqlalchemy import create_engine
+
+      pg_user = os.environ["PG_USER"]
+      pg_pass = os.environ["PG_PASSWORD"]
+      pg_db   = os.environ["PG_DB"]
+      engine  = create_engine(f"postgresql+psycopg2://{pg_user}:{pg_pass}@pgdatabase:5432/{pg_db}")
+
+      file_path   = os.environ["FILE_PATH"]
+      staging_tbl = os.environ["STAGING_TBL"]
+      load_year   = os.environ["LOAD_YEAR"]
+      load_month  = os.environ["LOAD_MONTH"]
+
+      print(f"Reading: {file_path}")
+      df = pd.read_csv(file_path, compression="gzip", low_memory=False)
+      print(f"Loaded {len(df):,} rows from CSV")
+
+      # ── TRANSFORM ─────────────────────────────────────────────
+      # Keep only the columns we care about for credit-risk analysis
+      cols = ["id", "loan_amnt", "term", "int_rate", "grade", "loan_status",
+              "annual_inc", "dti", "delinq_2yrs", "purpose", "total_pymnt",
+              "issue_d"]
+      df = df[[c for c in cols if c in df.columns]].copy()
+
+      # Drop rows missing the primary key
+      df = df.dropna(subset=["id"])
+      df["id"] = df["id"].astype("int64")
+
+      # Stamp every row with the load year/month for traceability
+      df["load_year"]  = load_year
+      df["load_month"] = load_month
+
+      # ── LOAD to staging ───────────────────────────────────────
+      df.to_sql(
+          staging_tbl,
+          engine,
+          if_exists="append",
+          index=False,
+          chunksize=10000
+      )
+      print(f"Loaded {len(df):,} rows to {staging_tbl}")
+
+      from kestra import Kestra
+      Kestra.outputs({"row_count": int(len(df))})
+
+  # ── STEP 4: MERGE staging into production (idempotent UPSERT) ──────
+  # If a loan id already exists, update mutable fields. Otherwise insert.
+  - id: merge_to_production
+    type: io.kestra.plugin.jdbc.postgresql.Queries
+    sql: |
+      INSERT INTO {{ vars.prod_table }} (
+          id, loan_amnt, term, int_rate, grade, loan_status,
+          annual_inc, dti, delinq_2yrs, purpose, total_pymnt, issue_d,
+          load_year, load_month
+      )
+      SELECT
+          id, loan_amnt, term, int_rate, grade, loan_status,
+          annual_inc, dti, delinq_2yrs, purpose, total_pymnt, issue_d,
+          load_year, load_month
+      FROM {{ vars.staging_table }}
+      ON CONFLICT (id) DO UPDATE SET
+          loan_status   = EXCLUDED.loan_status,
+          total_pymnt   = EXCLUDED.total_pymnt,
+          loaded_at     = CURRENT_TIMESTAMP;
+
+  # ── STEP 5: VERIFY — count rows in each table ───────────────────────
+  - id: row_counts
+    type: io.kestra.plugin.jdbc.postgresql.Queries
+    fetchType: FETCH
+    sql: |
+      SELECT
+          (SELECT COUNT(*) FROM {{ vars.staging_table }}) AS staging_rows,
+          (SELECT COUNT(*) FROM {{ vars.prod_table }})    AS production_rows;
+
+  - id: log_counts
+    type: io.kestra.plugin.core.log.Log
+    message: "Row counts after merge: {{ outputs.row_counts.rows }}"

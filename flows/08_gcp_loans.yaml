@@ -1,0 +1,134 @@
+id: gcp_loans_elt
+namespace: zoomcamp.credit
+description: "ELT: extract monthly loan CSV → upload to GCS → external table → MERGE into native BigQuery table"
+
+inputs:
+  - id: year
+    type: STRING
+    defaults: "2015"
+  - id: month
+    type: STRING
+    defaults: "01"
+
+tasks:
+
+  # ── STAGE: copy the mounted CSV into Kestra's task working dir ────
+  # gcs.Upload's `from:` expects a kestra:// internal-storage URI, not
+  # a filesystem path. Copying the file into outputFiles makes Kestra
+  # ingest it into internal storage and returns a kestra:// URI we can
+  # hand to gcs.Upload. Inputs are referenced directly here (not via
+  # `vars`) because nested Pebble templates in `vars` don't always
+  # render inside shell commands.
+  - id: stage_local_file
+    type: io.kestra.plugin.scripts.shell.Commands
+    taskRunner:
+      type: io.kestra.plugin.core.runner.Process
+    outputFiles:
+      - "loans_{{ inputs.year }}-{{ inputs.month }}.csv.gz"
+    commands:
+      - cp "/app/data/loans_{{ inputs.year }}-{{ inputs.month }}.csv.gz" "loans_{{ inputs.year }}-{{ inputs.month }}.csv.gz"
+
+  # ── LOAD: upload the staged file to GCS ────────────────────────────
+  - id: upload_to_gcs
+    type: io.kestra.plugin.gcp.gcs.Upload
+    serviceAccount: "{{ secret('GCP_CREDS') }}"
+    projectId: "{{ kv('GCP_PROJECT_ID') }}"
+    from: "{{ outputs.stage_local_file.outputFiles['loans_' ~ inputs.year ~ '-' ~ inputs.month ~ '.csv.gz'] }}"
+    to: "gs://{{ kv('GCP_BUCKET_NAME') }}/loans/{{ inputs.year }}/{{ inputs.month }}/loans_{{ inputs.year }}-{{ inputs.month }}.csv.gz"
+
+  # ── CREATE EXTERNAL TABLE pointing at the GCS file ─────────────────
+  # External tables don't move data — they let BigQuery read directly
+  # from GCS. Cheap, fast, and a clean staging layer.
+  - id: create_external_table
+    type: io.kestra.plugin.gcp.bigquery.Query
+    serviceAccount: "{{ secret('GCP_CREDS') }}"
+    projectId: "{{ kv('GCP_PROJECT_ID') }}"
+    location: "{{ kv('GCP_BQ_LOCATION') }}"
+    sql: |
+      CREATE OR REPLACE EXTERNAL TABLE `{{ kv('GCP_PROJECT_ID') }}.{{ kv('GCP_DATASET') }}.loan_applications_external_{{ inputs.year }}_{{ inputs.month }}`
+      OPTIONS (
+          format            = 'CSV',
+          skip_leading_rows = 1,
+          compression       = 'GZIP',
+          uris              = ['gs://{{ kv("GCP_BUCKET_NAME") }}/loans/{{ inputs.year }}/{{ inputs.month }}/loans_{{ inputs.year }}-{{ inputs.month }}.csv.gz']
+      );
+
+  # ── TRANSFORM: MERGE into the native production table ─────────────
+  # Idempotent: re-running the same month updates changed rows
+  # (loan_status, total_pymnt) and inserts any new ones.
+  - id: merge_to_native_table
+    type: io.kestra.plugin.gcp.bigquery.Query
+    serviceAccount: "{{ secret('GCP_CREDS') }}"
+    projectId: "{{ kv('GCP_PROJECT_ID') }}"
+    location: "{{ kv('GCP_BQ_LOCATION') }}"
+    sql: |
+      CREATE TABLE IF NOT EXISTS `{{ kv('GCP_PROJECT_ID') }}.{{ kv('GCP_DATASET') }}.loan_applications` (
+          id            INT64,
+          loan_amnt     NUMERIC,
+          term          STRING,
+          int_rate      NUMERIC,
+          grade         STRING,
+          loan_status   STRING,
+          annual_inc    NUMERIC,
+          dti           NUMERIC,
+          delinq_2yrs   INT64,
+          purpose       STRING,
+          total_pymnt   NUMERIC,
+          issue_d       STRING,
+          load_year     STRING,
+          load_month    STRING,
+          loaded_at     TIMESTAMP
+      );
+
+      MERGE `{{ kv('GCP_PROJECT_ID') }}.{{ kv('GCP_DATASET') }}.loan_applications` T
+      USING (
+          SELECT
+              CAST(id AS INT64)                          AS id,
+              CAST(loan_amnt AS NUMERIC)                 AS loan_amnt,
+              term                                       AS term,
+              CAST(REPLACE(CAST(int_rate AS STRING), '%', '') AS NUMERIC) AS int_rate,
+              grade                                      AS grade,
+              loan_status                                AS loan_status,
+              CAST(annual_inc AS NUMERIC)                AS annual_inc,
+              CAST(dti AS NUMERIC)                       AS dti,
+              CAST(delinq_2yrs AS INT64)                 AS delinq_2yrs,
+              purpose                                    AS purpose,
+              CAST(total_pymnt AS NUMERIC)               AS total_pymnt,
+              issue_d                                    AS issue_d,
+              '{{ inputs.year }}'                        AS load_year,
+              '{{ inputs.month }}'                       AS load_month,
+              CURRENT_TIMESTAMP()                        AS loaded_at
+          FROM `{{ kv('GCP_PROJECT_ID') }}.{{ kv('GCP_DATASET') }}.loan_applications_external_{{ inputs.year }}_{{ inputs.month }}`
+          WHERE id IS NOT NULL
+      ) S
+      ON T.id = S.id
+      WHEN MATCHED THEN
+          UPDATE SET loan_status = S.loan_status,
+                     total_pymnt = S.total_pymnt,
+                     loaded_at   = S.loaded_at
+      WHEN NOT MATCHED THEN
+          INSERT ROW;
+
+  # ── VERIFY: count rows and compute averages for the loaded month ──
+  - id: verify
+    type: io.kestra.plugin.gcp.bigquery.Query
+    serviceAccount: "{{ secret('GCP_CREDS') }}"
+    projectId: "{{ kv('GCP_PROJECT_ID') }}"
+    location: "{{ kv('GCP_BQ_LOCATION') }}"
+    fetchType: FETCH
+    sql: |
+      SELECT
+          load_year,
+          load_month,
+          COUNT(*)                       AS rows_loaded,
+          ROUND(AVG(loan_amnt), 2)       AS avg_loan_amnt,
+          ROUND(AVG(int_rate), 2)        AS avg_int_rate
+      FROM `{{ kv('GCP_PROJECT_ID') }}.{{ kv('GCP_DATASET') }}.loan_applications`
+      WHERE load_year = '{{ inputs.year }}' AND load_month = '{{ inputs.month }}'
+      GROUP BY load_year, load_month;
+
+  - id: log_verify
+    type: io.kestra.plugin.core.log.Log
+    message: |
+      BigQuery load result for {{ inputs.year }}-{{ inputs.month }}:
+      {{ outputs.verify.rows }}

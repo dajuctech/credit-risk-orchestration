@@ -1,0 +1,48 @@
+id: gcp_kv_setup
+namespace: zoomcamp.credit
+description: "Store GCP configuration in Kestra KV Store. Run ONCE manually after first setup."
+
+tasks:
+
+  # ── Store GCP project ID ────────────────────────────────────
+  - id: set_project_id
+    type: io.kestra.plugin.core.kv.Set
+    key: GCP_PROJECT_ID
+    value: "de-zoomcamp-2025-12345"
+
+  # ── Store BigQuery location (where the dataset lives) ───────
+  - id: set_bq_location
+    type: io.kestra.plugin.core.kv.Set
+    key: GCP_BQ_LOCATION
+    value: "EU"
+
+  # ── Store GCS region (where the bucket lives) ───────────────
+  - id: set_gcs_region
+    type: io.kestra.plugin.core.kv.Set
+    key: GCP_GCS_REGION
+    value: "europe-west2"
+
+  # ── Store the GCS bucket name (Module 02 provisions it) ─────
+  # 07_gcp_setup.yaml will create this bucket if it doesn't exist.
+  # Bucket names must be globally unique — keep the project ID prefix.
+  - id: set_bucket_name
+    type: io.kestra.plugin.core.kv.Set
+    key: GCP_BUCKET_NAME
+    value: "de-zoomcamp-2025-12345-credit-data-lake"
+
+  # ── Store the BigQuery dataset name from Module 01 ──────────
+  - id: set_dataset
+    type: io.kestra.plugin.core.kv.Set
+    key: GCP_DATASET
+    value: "credit_risk_data"
+
+  # ── Confirm by reading the values back ──────────────────────
+  - id: confirm
+    type: io.kestra.plugin.core.log.Log
+    message: |
+      KV Store values now set:
+        GCP_PROJECT_ID  = {{ kv('GCP_PROJECT_ID') }}
+        GCP_BQ_LOCATION = {{ kv('GCP_BQ_LOCATION') }}
+        GCP_GCS_REGION  = {{ kv('GCP_GCS_REGION') }}
+        GCP_BUCKET_NAME = {{ kv('GCP_BUCKET_NAME') }}
+        GCP_DATASET     = {{ kv('GCP_DATASET') }}

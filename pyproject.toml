@@ -1,0 +1,13 @@
+[project]
+name = "credit-orchestration"
+version = "0.1.0"
+description = "Module 02 credit-risk orchestration pipeline (Kestra)"
+requires-python = "==3.13.*"
+dependencies = [
+    "pandas>=2.3.3",
+]
+
+# Declare this project as its own workspace root so uv doesn't
+# attach it to a parent pyproject.toml further up the tree.
+[tool.uv.workspace]
+members = []
